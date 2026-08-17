@@ -2,6 +2,7 @@ import base64
 import fnmatch
 import io
 import json
+import logging
 import subprocess
 import urllib
 import zipfile
@@ -34,6 +35,8 @@ from spider.items import ScrapedItem
 from user.models import Team
 from user.utils import load_class_by_name
 from watercrawl.celery import app
+
+logger = logging.getLogger(__name__)
 
 
 class BaseHelpers:
@@ -831,8 +834,20 @@ class CrawlerService:
             *self.config_helpers.get_spider_settings(),
         ]
         try:
-            subprocess.run(params, check=True, cwd=settings.BASE_DIR)
-        except subprocess.CalledProcessError:
+            subprocess.run(
+                params,
+                check=True,
+                cwd=settings.BASE_DIR,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as e:
+            logger.error(
+                "Scrapy spider failed for crawl_request=%s\nstdout:\n%s\nstderr:\n%s",
+                self.crawl_request.pk,
+                e.stdout,
+                e.stderr,
+            )
             self.crawl_request.duration = timezone.now() - self.crawl_request.created_at
             self.crawl_request.status = consts.CRAWL_STATUS_FAILED
             self.crawl_request.save(update_fields=["status", "duration"])
@@ -849,6 +864,12 @@ class CrawlerService:
         if not self.proxy_service:
             return
         return self.proxy_service.get_proxy_object()
+
+    @property
+    def proxy_url(self):
+        if not self.proxy_service:
+            return
+        return self.proxy_service.get_proxy_url()
 
     @classmethod
     def make_with_pk(cls, crawl_request_pk: str):
@@ -945,7 +966,28 @@ class SearchService:
             "-a",
             f"search_request_uuid={self.search_request.pk}",
         ]
-        subprocess.run(params, check=True)
+        try:
+            subprocess.run(
+                params,
+                check=True,
+                cwd=settings.BASE_DIR,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as e:
+            logger.error(
+                "Scrapy spider failed for search_request=%s\nstdout:\n%s\nstderr:\n%s",
+                self.search_request.pk,
+                e.stdout,
+                e.stderr,
+            )
+            self.search_request.duration = (
+                timezone.now() - self.search_request.created_at
+            )
+            self.search_request.status = consts.CRAWL_STATUS_FAILED
+            self.search_request.save(update_fields=["status", "duration"])
+            self.pubsub_service.send_status("state")
+            raise
 
         self.search_request.refresh_from_db()
         self.search_request.duration = timezone.now() - self.search_request.created_at
@@ -1155,19 +1197,14 @@ class ProxyService:
         return ProxyServer.objects.filter(Q(team=team) | Q(team__isnull=True))
 
     @classmethod
-    def get_proxy_for_crawl_request(
-        cls, crawl_request: CrawlRequest
-    ) -> Optional["ProxyService"]:
-        proxies = cls.get_team_proxies(crawl_request.team)
+    def get_proxy_by_team_and_slug(cls, team, slug=None):
+        proxies = cls.get_team_proxies(team)
         if not proxies.exists():
             return None
         proxies = proxies.order_by("team", "?")
-        proxy_slug = crawl_request.options.get("spider_options", {}).get(
-            "proxy_server", None
-        )
 
-        if proxy_slug:
-            proxy = proxies.filter(slug=proxy_slug).first()
+        if slug:
+            proxy = proxies.filter(slug=slug).first()
             if proxy:
                 return cls(proxy)
 
@@ -1175,7 +1212,21 @@ class ProxyService:
         if default_proxy:
             return cls(default_proxy)
 
-        return None
+    @classmethod
+    def get_proxy_for_crawl_request(
+        cls, crawl_request: CrawlRequest
+    ) -> Optional["ProxyService"]:
+        proxy_slug = crawl_request.options.get("spider_options", {}).get(
+            "proxy_server", None
+        )
+        return cls.get_proxy_by_team_and_slug(crawl_request.team, proxy_slug)
+
+    @classmethod
+    def get_proxy_for_sitemap_request(
+        cls, sitemap_request: SitemapRequest
+    ) -> Optional["ProxyService"]:
+        proxy_slug = sitemap_request.options.get("proxy_server", None)
+        return cls.get_proxy_by_team_and_slug(sitemap_request.team, proxy_slug)
 
     def get_proxy_object(self) -> dict[str, str]:
         return {
@@ -1190,8 +1241,8 @@ class ProxyService:
             else None,
         }
 
-    @classmethod
-    def test_proxy(cls, host, port, proxy_type, username=None, password=None):
+    @staticmethod
+    def __make_proxy_url(host, port, proxy_type, username=None, password=None):
         username_password = ""
         if username:
             username_password = username
@@ -1204,21 +1255,39 @@ class ProxyService:
         if username_password:
             username_password += "@"
 
+        return f"{proxy_type}://{username_password}{host}:{port}"
+
+    @classmethod
+    def test_proxy(cls, host, port, proxy_type, username=None, password=None):
+        proxy_url = cls.__make_proxy_url(host, port, proxy_type, username, password)
+
         response = requests.get(
             "https://httpbin.org/ip",
             proxies={
-                "http": f"{proxy_type}://{username_password}{host}:{port}",
-                "https": f"{proxy_type}://{username_password}{host}:{port}",
+                "http": proxy_url,
+                "https": proxy_url,
             },
             timeout=10,
         )
         response.raise_for_status()
         return response.json()
 
+    def get_proxy_url(self):
+        return self.__make_proxy_url(
+            self.proxy_server.host,
+            self.proxy_server.port,
+            self.proxy_server.proxy_type,
+            self.proxy_server.username,
+            decrypt_key(self.proxy_server.password)
+            if self.proxy_server.password
+            else None,
+        )
+
 
 class SitemapRequestService:
     def __init__(self, sitemap: SitemapRequest):
         self.sitemap = sitemap
+        self.proxy_service = ProxyService.get_proxy_for_sitemap_request(sitemap)
         self.pubsub_service = SitemapPubSupService(self.sitemap)
         self.config_helpers = SitemapHelpers(self.sitemap)
 
@@ -1239,9 +1308,20 @@ class SitemapRequestService:
             f"sitemap_request_uuid={self.sitemap.pk}",
         ]
         try:
-            subprocess.run(params, check=True)
+            subprocess.run(
+                params,
+                check=True,
+                cwd=settings.BASE_DIR,
+                capture_output=True,
+                text=True,
+            )
         except subprocess.CalledProcessError as e:
-            print(e)
+            logger.error(
+                "Scrapy spider failed for sitemap_request=%s\nstdout:\n%s\nstderr:\n%s",
+                self.sitemap.pk,
+                e.stdout,
+                e.stderr,
+            )
             self.sitemap.duration = timezone.now() - self.sitemap.created_at
             self.sitemap.status = consts.CRAWL_STATUS_FAILED
             self.sitemap.save(update_fields=["status", "duration"])
@@ -1255,6 +1335,18 @@ class SitemapRequestService:
         else:
             self.sitemap.status = consts.CRAWL_STATUS_FAILED
         self.sitemap.save(update_fields=["status", "duration"])
+
+    @cached_property
+    def proxy_object(self):
+        if not self.proxy_service:
+            return
+        return self.proxy_service.get_proxy_object()
+
+    @cached_property
+    def proxy_url(self):
+        if not self.proxy_service:
+            return
+        return self.proxy_service.get_proxy_url()
 
     def stop(self):
         self.sitemap.status = consts.CRAWL_STATUS_CANCELING

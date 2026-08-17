@@ -1,6 +1,8 @@
 from typing import Iterable
 
-from scrapy import Request, Spider, signals
+from scrapy import Request, signals
+
+from spider.spiders import SentryCaptureSpider
 from scrapy.exceptions import IgnoreRequest
 
 from core.services import CrawlerService, CrawlHelpers, BasePubSupService
@@ -8,7 +10,7 @@ from spider import settings
 from spider.items import ScrapedItem, LinkItem
 
 
-class SiteScrapper(Spider):
+class SiteScrapper(SentryCaptureSpider):
     name = "SiteScrapper"
     allowed_domains = []
 
@@ -22,6 +24,12 @@ class SiteScrapper(Spider):
         self.plugin_validators = {}
         self.init_plugins()
         self.num_items = 0
+
+    def get_proxy_meta(self):
+        return {
+            "proxy_object": self.crawler_service.proxy_object,
+            "proxy": self.crawler_service.proxy_url,
+        }
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -52,7 +60,7 @@ class SiteScrapper(Spider):
                 callback=self.parse,
                 errback=self.crawl_error,
                 meta={
-                    "proxy_object": self.crawler_service.proxy_object,
+                    **self.get_proxy_meta(),
                     "skip_playwright": self.helpers.ignore_rendering,
                 },
             )
@@ -92,7 +100,7 @@ class SiteScrapper(Spider):
                     callback=self.parse,
                     errback=self.crawl_error,
                     meta={
-                        "proxy_object": self.crawler_service.proxy_object,
+                        **self.get_proxy_meta(),
                         "skip_playwright": self.helpers.ignore_rendering,
                     },
                 )

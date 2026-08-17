@@ -1,3 +1,4 @@
+import hashlib
 import re
 
 from asgiref.sync import sync_to_async
@@ -13,24 +14,22 @@ from .spiders.sitemap import SitemapScrapper
 
 
 class SpiderPipeline:
-    @sync_to_async
-    def process_item(self, item: ScrapedItem, spider):
+    # Note: do not use @sync_to_async as a method decorator here. asgiref's
+    # SyncToAsync.__get__ returns a fresh functools.partial on every attribute
+    # access, which breaks Scrapy 2.14+ MiddlewareManager's
+    # _mw_methods_requiring_spider set membership check (the two
+    # pipe.process_item accesses produce two non-equal partials). When the
+    # check misses, Scrapy calls the method without the spider argument and
+    # silently drops every item. Define an async method and wrap the ORM call
+    # internally instead.
+    async def process_item(self, item, spider):
         if isinstance(item, ScrapedItem) and isinstance(spider, SiteScrapper):
-            """
-            spider # type: SiteScrapper
-            """
-            spider.crawler_service.add_scraped_item(item)
+            await sync_to_async(spider.crawler_service.add_scraped_item)(item)
         elif isinstance(item, SearchResult) and isinstance(spider, SearchScrapper):
-            """
-            spider # type: SearchScrapper
-            """
-            spider.search_service.add_search_result(item)
-
+            await sync_to_async(spider.search_service.add_search_result)(item)
         elif isinstance(item, SitemapResult) and isinstance(spider, SitemapScrapper):
-            """
-            spider # type: SitemapScrapper
-            """
-            spider.sitemap_request_service.add_sitemap_result(item)
+            await sync_to_async(spider.sitemap_request_service.add_sitemap_result)(item)
+        return item
 
 
 class SiteScrapperPipeline:
@@ -56,6 +55,14 @@ class SiteScrapperPipeline:
         crawler.signals.connect(pipeline.save_sitemap, signal=signals.spider_closed)
         return pipeline
 
+    @classmethod
+    def make_url_hash(cls, url):
+        url = url.split("#")[0]
+        url = url.strip()
+        if url.endswith("/"):
+            url = url[:-1]
+        return hashlib.md5(url.encode()).hexdigest()
+
     def process_item(self, item, spider):
         """
         Process each scraped item.
@@ -74,22 +81,25 @@ class SiteScrapperPipeline:
             # Normalize URL and title
             url = self._normalize_url(item.get("url", ""))
             title = self._normalize_title(item.get("title", ""))
+            url_hash = self.make_url_hash(url)
 
             if not url or not title:
                 self.logger.debug(f"Skipping item with empty URL or title: {item}")
                 return item
 
-            # Process unique URLs or update existing ones with better titles
-            if self._check_unique(url):
-                self.url_map[url] = title
+            if url_hash not in self.url_map:
+                self.url_map[url_hash] = {
+                    "url": url,
+                    "title": title,
+                }
                 self.processed_count += 1
                 if self.processed_count % 100 == 0:
                     self.logger.info(f"Processed {self.processed_count} unique URLs")
             else:
                 # Keep the shorter, more concise title
-                if len(self.url_map[url]) > len(title) and len(title) > 0:
+                if len(self.url_map[url_hash]["title"]) > len(title) > 0:
                     self.logger.debug(f"Updating title for {url}")
-                    self.url_map[url] = title
+                    self.url_map[url_hash]["title"] = title
                 self.duplicate_count += 1
 
             return item
@@ -109,7 +119,7 @@ class SiteScrapperPipeline:
             return
 
         await sync_to_async(spider.crawler_service.add_sitemap)(
-            [{"url": url, "title": text} for url, text in self.url_map.items()]
+            list(self.url_map.values())
         )
 
     def _normalize_url(self, url):

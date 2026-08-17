@@ -3,7 +3,7 @@ x-app: &app
     context: backend/
     dockerfile: Dockerfile
     args:
-      - VERSION=${VERSION:-v0.10.2}
+      - VERSION=${VERSION:-v0.12.3}
   depends_on:
     db:
       condition: service_healthy
@@ -88,6 +88,7 @@ x-app: &app
     - SCRAPY_GOOGLE_CSE_ID=${SCRAPY_GOOGLE_CSE_ID:-}
     - SCRAPY_MAX_NUMBER_OF_SITEMAP_URLS=${SCRAPY_MAX_NUMBER_OF_SITEMAP_URLS:-20000}
     - SCRAPY_SITEMAP_CRAWL_PAGE_LIMIT=${SCRAPY_SITEMAP_CRAWL_PAGE_LIMIT:-100}
+    - SCRAPY_GOOGLE_SEARCH_PAGE_LIMIT=${SCRAPY_GOOGLE_SEARCH_PAGE_LIMIT:-5}
 
     # Playwright
     - PLAYWRIGHT_SERVER=${PLAYWRIGHT_SERVER:-http://playwright:8000}
@@ -107,10 +108,28 @@ x-app: &app
     # MCP
     - MCP_SERVER=${MCP_SERVER:-http://localhost/sse}
 
+    # Sentry Settings
+    # ---------------
+    - SENTRY_DSN=${SENTRY_DSN:-}
+    - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-1.0}
+    - SENTRY_SEND_DEFAULT_PII=${SENTRY_SEND_DEFAULT_PII:-False}
+    - SENTRY_ENABLE_LOGS=${SENTRY_ENABLE_LOGS:-True}
+    - SENTRY_HTTP_PROXY=${SENTRY_HTTP_PROXY:-}
+    - SENTRY_HTTPS_PROXY=${SENTRY_HTTPS_PROXY:-}
+    - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-development}
+    - SENTRY_DEBUG=${SENTRY_DEBUG:-False}
+
 x-frontend: &frontend
-  image: watercrawl/frontend:${VERSION:-v0.10.2}
+  image: watercrawl/frontend:${VERSION:-v0.12.3}
   environment:
-    - VITE_API_BASE_URL=${API_BASE_URL:-http://localhost/api}
+    - VITE_API_BASE_URL=${API_BASE_URL:-}
+    - VITE_SENTRY_DSN=${SENTRY_FRONTEND_DSN:-}
+    - VITE_SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-development}
+    - VITE_SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-1.0}
+    - VITE_SENTRY_REPLAYS_SESSION_SAMPLE_RATE=${SENTRY_REPLAYS_SESSION_SAMPLE_RATE:-1.0}
+    - VITE_SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE=${SENTRY_REPLAYS_ON_ERROR_SAMPLE_RATE:-1.0}
+    - VITE_SENTRY_SEND_DEFAULT_PII=${SENTRY_SEND_DEFAULT_PII:-False}
+    - VITE_SENTRY_ENABLE_LOGS=${SENTRY_ENABLE_LOGS:-True}
   depends_on:
     - app
 
@@ -125,7 +144,7 @@ services:
     environment:
       - MINIO_PRIVATE_BUCKET=${MINIO_PRIVATE_BUCKET:-private}
       - MINIO_PUBLIC_BUCKET=${MINIO_PUBLIC_BUCKET:-public}
-    command: ["/bin/sh", "/entrypoint.sh"]
+    command: [ "/bin/sh", "/entrypoint.sh" ]
     depends_on:
       - app
       - frontend
@@ -159,7 +178,7 @@ services:
       - MINIO_SERVER_URL=${MINIO_SERVER_URL:-http://localhost/}
       - MINIO_ROOT_USER=${MINIO_ACCESS_KEY:-minio}
       - MINIO_ROOT_PASSWORD=${MINIO_SECRET_KEY:-minio123}
-    
+
   playwright:
     image: watercrawl/playwright:1.1
     restart: always
@@ -179,7 +198,7 @@ services:
     volumes:
       - ./volumes/postgres-db:/var/lib/postgresql/data
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready" ]
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER}" ]
       interval: 10s
       timeout: 5s
       retries: 5

@@ -4,10 +4,18 @@ import django
 from django.conf import settings
 
 from core.utils import get_active_plugins
+from watercrawl.sentry import init_sentry
 
 sys.path.append(os.path.dirname(os.path.abspath(".")))
 os.environ["DJANGO_SETTINGS_MODULE"] = "watercrawl.settings"
+# Scrapy >= 2.14 runs spider __init__/from_crawler inside the asyncio event loop,
+# so the sync ORM lookups in our spider constructors would raise
+# SynchronousOnlyOperation. The lookups are brief and one-shot, so we opt in to
+# Django's documented escape hatch for sync-from-async ORM access.
+os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
 django.setup()
+
+init_sentry()
 
 # Scrapy settings for spider project
 #
@@ -69,6 +77,7 @@ DOWNLOADER_MIDDLEWARES = {
 # Enable or disable extensions
 # See https://docs.scrapy.org/en/latest/topics/extensions.html
 EXTENSIONS = {
+    "spider.sentry_unhandled.SentryUnhandledExtension": 10,
     "spider.extensions.StopAfterRequestsExtension": 500,
     # "scrapy.extensions.telnet.TelnetConsole": None,
 }
@@ -117,6 +126,11 @@ HTTPCACHE_STORAGE = "scrapy.extensions.httpcache.FilesystemCacheStorage"
 TWISTED_REACTOR = "twisted.internet.asyncioreactor.AsyncioSelectorReactor"
 FEED_EXPORT_ENCODING = "utf-8"
 
+# Scrapy 2.14 switched the default scheduler priority queue to
+# DownloaderAwarePriorityQueue, which raises if CONCURRENT_REQUESTS_PER_IP is
+# set. We rely on per-IP concurrency limits, so pin the previous default.
+SCHEDULER_PRIORITY_QUEUE = "scrapy.pqueues.ScrapyPriorityQueue"
+
 LOG_LEVEL = settings.SCRAPY_LOG_LEVEL
 
 PLAYWRIGHT_SERVER = settings.PLAYWRIGHT_SERVER
@@ -136,3 +150,4 @@ GOOGLE_CSE_ID = settings.SCRAPY_GOOGLE_CSE_ID
 
 MAX_NUMBER_OF_SITEMAP_URLS = settings.SCRAPY_MAX_NUMBER_OF_SITEMAP_URLS
 SITEMAP_CRAWL_PAGE_LIMIT = settings.SCRAPY_SITEMAP_CRAWL_PAGE_LIMIT
+GOOGLE_SEARCH_PAGE_LIMIT = settings.SCRAPY_GOOGLE_SEARCH_PAGE_LIMIT
